@@ -1,16 +1,26 @@
 name: Daily Repo Maintenance
 
-permissions:
-  contents: write
+# Three jobs on three separate machines:
+#
+#   plan     lists the repos                         read-only token
+#   analyze  runs linters, builds, tests, packages   no secrets at all
+#   publish  opens PRs, pushes, reports              write token, no third-party code
+#
+# Rules checked by tests/phase2-regressions.sh:
+#   - secrets appear only in the publish job, on the steps that need them
+#   - every action is pinned to a full commit SHA
+#   - tools are installed from files with checksums (tools/)
+
+permissions: {}
 
 concurrency:
   group: daily-repo-maintenance
   cancel-in-progress: false
 
 on:
-  schedule:
-    # Run 12 times a day (every 2 hours at minute 17)
-    - cron: '17 */2 * * *'
+  # Manual runs only, until a dry run has been checked. To run on a schedule:
+  #   schedule:
+  #     - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -19,146 +29,153 @@ on:
         default: 'false'
 
 jobs:
-  maintain:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
-
+  plan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      repos: ${{ steps.list.outputs.repos }}
     steps:
-      - name: Checkout automation repo
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: List repositories
+        id: list
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_USER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          repos=$(bash daily-maintenance.sh plan)
+          echo "repos=${repos}" >> "$GITHUB_OUTPUT"
+
+  analyze:
+    needs: plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        repo: ${{ fromJSON(needs.plan.outputs.repos) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '20.20.0'
+          package-manager-cache: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12.16'
+
+      - name: Install pinned tools
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --require-hashes --only-binary :all: --no-deps -r tools/requirements.txt
+          npm ci --prefix tools --ignore-scripts --no-audit --no-fund
+          bash lib/install-tools.sh "$RUNNER_TEMP/tools" gitleaks hadolint lychee yq trivy syft
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/tools/node_modules/.bin" >> "$GITHUB_PATH"
+
+      # Administrator rights would let a malicious package read the memory of
+      # the runner itself. Nothing after this point needs them.
+      - name: Drop administrator rights
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service || true
+          sudo rm -f /var/run/docker.sock
+          sudo find /etc/sudoers.d -type f -delete
+          if sudo -n true 2>/dev/null; then
+            echo "::error::sudo still works; refusing to run third-party code"
+            exit 1
+          fi
+
+      - name: Analyze, build and test
+        env:
+          GH_USER: ${{ github.repository_owner }}
+          REPO: ${{ matrix.repo }}
+        run: bash daily-maintenance.sh analyze "$REPO" "$RUNNER_TEMP/results"
+
+      - name: Save result
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: result-${{ matrix.repo }}
+          path: ${{ runner.temp }}/results/result-${{ matrix.repo }}/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: [plan, analyze]
+    # Also after a failed analysis: healthy repos are still published, and the
+    # missing ones make this job fail.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned yq
+        run: |
+          set -euo pipefail
+          bash lib/install-tools.sh "$RUNNER_TEMP/tools" yq
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+
+      - name: Download results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: result-*
+          path: ${{ runner.temp }}/results
+          merge-multiple: false
 
       - name: Validate maintenance credentials
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-          GH_USER: ${{ secrets.GH_USERNAME }}
         run: |
           set -euo pipefail
-          if [[ -z "$GH_TOKEN" || -z "$GH_USER" ]]; then
-            echo "::error::Set the PAT_TOKEN and GH_USERNAME repository secrets before running maintenance."
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::error::Set the PAT_TOKEN repository secret before running maintenance."
             exit 1
           fi
           if ! gh api user --jq '.login' >/dev/null; then
             echo "::error::PAT_TOKEN authentication failed. Check whether the token expired or was revoked, then replace the repository secret."
             exit 1
           fi
-          if ! gh api "repos/${GITHUB_REPOSITORY}" --jq '.permissions.push' | grep -qx true; then
+          if [[ "$(gh api "repos/${GITHUB_REPOSITORY}" --jq '.permissions.push')" != "true" ]]; then
             echo "::error::PAT_TOKEN needs access to this repository with Contents read/write permission. Check its repository selection and organization approval."
             exit 1
           fi
 
-      # Other repositories are cloned with PAT_TOKEN by the maintenance script.
-      # Remove checkout's repository-wide auth header so it cannot override that token.
-      - name: Configure maintenance git authentication
+      - name: Publish changes and reports
         env:
           GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-        run: |
-          git config --local --unset-all http.https://github.com/.extraheader || true
-          gh auth setup-git
-
-      - name: Configure git identity
-        run: |
-          git config --global user.name "Param96"
-          git config --global user.email "paramppatel100@gmail.com"
-
-      - name: Set up Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Install Python tools
-        run: |
-          pip install --quiet \
-            black \
-            pip-audit \
-            autoflake \
-            mypy \
-            pytest \
-            pyyaml \
-            vulture \
-            radon
-
-      - name: Install Node tools
-        run: |
-          npm install -g eslint prettier
-
-      - name: Install CLI tools
-        run: |
-          set -euo pipefail
-
-          # GitHub CLI (usually pre-installed on ubuntu-latest)
-          type -p gh >/dev/null || (sudo apt-get update && sudo apt-get install -y gh)
-
-          # gitleaks — secret scanner
-          GITLEAKS_VERSION="8.18.4"
-          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
-            | sudo tar xz -C /usr/local/bin gitleaks
-          echo "✅ gitleaks installed"
-
-          # hadolint — Dockerfile linter
-          HADOLINT_VERSION="2.12.0"
-          sudo curl -sSfL -o /usr/local/bin/hadolint \
-            "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-x86_64"
-          sudo chmod +x /usr/local/bin/hadolint
-          echo "✅ hadolint installed"
-
-          # lychee — broken link checker
-          LYCHEE_VERSION="0.15.1"
-          curl -sSfL "https://github.com/lycheeverse/lychee/releases/download/v${LYCHEE_VERSION}/lychee-v${LYCHEE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
-            | sudo tar xz -C /usr/local/bin lychee
-          echo "✅ lychee installed"
-
-          # yq — YAML processor
-          YQ_VERSION="4.44.2"
-          sudo curl -sSfL -o /usr/local/bin/yq \
-            "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_amd64"
-          sudo chmod +x /usr/local/bin/yq
-          echo "✅ yq installed"
-
-          # trivy — vulnerability scanner for containers and filesystems
-          TRIVY_VERSION="0.73.0"
-          curl -sSfL "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" \
-            | sudo tar xz -C /usr/local/bin trivy
-          echo "✅ trivy installed"
-
-          # syft — SBOM generator
-          curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sudo sh -s -- -b /usr/local/bin
-          echo "✅ syft installed"
-
-      - name: Make scripts executable
-        run: chmod +x daily-maintenance.sh modules/*.sh lib/*.sh 2>/dev/null || true
-
-      - name: Run daily maintenance
-        env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-          GH_USER: ${{ secrets.GH_USERNAME }}
-          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          GH_USER: ${{ github.repository_owner }}
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
-        run: bash daily-maintenance.sh
-
-      - name: Commit reports (if any)
-        if: success() && github.event.inputs.dry_run != 'true'
-        env:
-          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
-        run: |
-          cd ${{ github.workspace }}
-          git add reports/ stats/ || true
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: daily reports $(date -u +'%Y-%m-%d')"
-            git push
-          fi
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
+          REPOS_JSON: ${{ needs.plan.outputs.repos }}
+        run: bash daily-maintenance.sh publish "$RUNNER_TEMP/results"
 
       - name: Notify on failure
         if: failure()
         env:
           WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           if [[ -n "${WEBHOOK_URL:-}" ]]; then
+            message="⚠️ Daily maintenance workflow FAILED. Check: ${RUN_URL}"
             curl -sfS -H "Content-Type: application/json" \
-              -d '{"content":"⚠️ Daily maintenance workflow FAILED. Check: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}","text":"⚠️ Daily maintenance workflow FAILED. Check: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"}' \
-              "$WEBHOOK_URL" || true
+              -d "{\"content\":\"${message}\",\"text\":\"${message}\"}" \
+              "$WEBHOOK_URL"
           fi

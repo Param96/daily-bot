@@ -38,32 +38,24 @@ run_code_quality() {
       log_info "Running autoflake..."
       autoflake --in-place --remove-all-unused-imports --remove-unused-variables -r . || true
 
-      local pr_mode
-      pr_mode=$(cfg_get "quality.autoflake_pr_mode")
-      if [[ "$pr_mode" == "true" ]]; then
-        git add -A
-        local preview
-        preview=$(diff_preview 150)
-        local pr_body
-        pr_body=$(printf '## Autoflake: Remove unused imports and variables\n\nAutomated cleanup by daily-bot. Please review carefully — dynamic imports (e.g. via `getattr`, `importlib`, `__all__`) may be incorrectly removed.\n\n### Changes\n\n%s' "$preview")
-        if propose_as_pr "$repo_name" "autoflake" "fix: remove unused imports and variables" "$pr_body"; then
-          log_summary "$repo_name" "quality" "autoflake" "Proposed unused import removal as PR"
-        fi
-      else
-        if commit_and_push "fix: remove unused imports and variables"; then
-          log_info "autoflake: removed unused imports and variables"
-          log_summary "$repo_name" "quality" "autoflake" "Removed unused imports and variables"
-        fi
+      # Saved for testing; PR or direct commit is decided when publishing.
+      local autoflake_diff change_rc=0
+      autoflake_diff=$(git diff -- '*.py' 2>/dev/null | head -n 150 || true)
+      collect_change "autoflake" "$autoflake_diff" '*.py' || change_rc=$?
+      if (( change_rc == 0 )); then
+        log_summary "$repo_name" "quality" "autoflake" "Prepared unused import removal"
+      elif (( change_rc == 2 )); then
+        log_summary "$repo_name" "quality" "autoflake" "ERROR: autoflake changes could not be saved"
       fi
     fi
   fi
 
   # 2. quality.ts_prune
   if [[ "$(cfg_get "quality.ts_prune")" == "true" ]]; then
-    if [[ -f "tsconfig.json" ]] && (command -v ts-prune &>/dev/null || command -v npx &>/dev/null); then
+    if [[ -f "tsconfig.json" ]] && _node_tool ts-prune &>/dev/null; then
       log_info "Running ts-prune..."
       local ts_prune_output
-      ts_prune_output=$(npx --yes ts-prune 2>&1 || true)
+      ts_prune_output=$("$(_node_tool ts-prune)" 2>&1 || true)
       local unused_count=0
       if [[ -n "$ts_prune_output" ]]; then
         unused_count=$(echo "$ts_prune_output" | grep -v '^\s*$' | wc -l | tr -d ' ')
@@ -97,10 +89,10 @@ run_code_quality() {
 
   # 4. quality.tsc
   if [[ "$(cfg_get "quality.tsc")" == "true" ]]; then
-    if [[ -f "tsconfig.json" ]] && (command -v tsc &>/dev/null || command -v npx &>/dev/null); then
+    if [[ -f "tsconfig.json" ]] && _node_tool tsc &>/dev/null; then
       log_info "Running tsc..."
       local tsc_output
-      tsc_output=$(npx --yes tsc --noEmit 2>&1 || true)
+      tsc_output=$("$(_node_tool tsc)" --noEmit 2>&1 || true)
       local tsc_error_count=0
       if [[ -n "$tsc_output" ]]; then
         tsc_error_count=$(echo "$tsc_output" | grep -c "error TS" || true)
@@ -158,10 +150,10 @@ run_code_quality() {
   fi
   # 7. quality.depcheck — Find unused dependencies in JS/TS projects
   if [[ "$(cfg_get "quality.depcheck")" == "true" ]]; then
-    if [[ -f "package.json" ]] && command -v npx &>/dev/null; then
+    if [[ -f "package.json" ]] && _node_tool depcheck &>/dev/null; then
       log_info "Running depcheck for ${repo_name}..."
       local depcheck_output
-      depcheck_output=$(npx --yes depcheck --json 2>/dev/null || true)
+      depcheck_output=$("$(_node_tool depcheck)" --json 2>/dev/null || true)
       if [[ -n "$depcheck_output" && "$depcheck_output" != "{}" ]]; then
         local unused_deps missing_deps
         unused_deps=$(echo "$depcheck_output" | python3 -c "
@@ -230,11 +222,11 @@ except: print(0)
 
   # 10. quality.jscpd — Code duplication detection
   if [[ "$(cfg_get "quality.jscpd")" == "true" ]]; then
-    if command -v npx &>/dev/null; then
+    if _node_tool jscpd &>/dev/null; then
       log_info "Running jscpd duplication detection for ${repo_name}..."
       local jscpd_output jscpd_json
       jscpd_json=$(mktemp)
-      npx --yes jscpd . --reporters json --output "$jscpd_json" --silent 2>/dev/null || true
+      "$(_node_tool jscpd)" . --reporters json --output "$jscpd_json" --silent 2>/dev/null || true
 
       local dup_percentage="0" dup_clones="0"
       if [[ -f "${jscpd_json}/jscpd-report.json" ]]; then

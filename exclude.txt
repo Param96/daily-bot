@@ -5,5 +5,5 @@ TensorTonic-Solutions
 testrep
 Param96
 microfinance
-LogisticShippingRates
+LogisticsShippingRates
 LeetCode

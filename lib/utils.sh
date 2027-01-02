@@ -9,6 +9,24 @@
 # ---- Globals (set by orchestrator before sourcing) ----
 # GH_USER, GH_TOKEN, DRY_RUN, WORKDIR, SCRIPT_DIR, SUMMARY_FILE
 
+# Isolated mode for every Python call: never import modules (yaml.py, json.py...)
+# from the repository being processed.
+python3() { command python3 -I "$@"; }
+
+# The bot runs in separate phases, set by daily-maintenance.sh:
+#   analyze  runs third-party code, has no GitHub token
+#   publish  has the write token, runs no third-party code
+in_phase() { [[ "${DAILYBOT_PHASE:-}" == "$1" ]]; }
+
+# Path of a Node tool: the repo's own copy if installed, else the bot's pinned one.
+_node_tool() {
+  if [[ -x "node_modules/.bin/$1" ]]; then
+    echo "./node_modules/.bin/$1"
+  else
+    command -v "$1"
+  fi
+}
+
 # ---- Summary / Logging ----
 
 # Counters
@@ -23,76 +41,152 @@ init_summary() {
 
 # Append a structured entry to the summary JSON.
 # Usage: log_summary "repo-name" "module" "action" "detail"
+#
+# SECURITY: these values can contain text written by strangers (issue titles,
+# link-checker output, file names). They are passed to Python/jq as arguments
+# and must never be pasted into program source. `python3 -I` also stops Python
+# from importing modules (e.g. a json.py) out of the repository being scanned.
 log_summary() {
   local repo="$1" module="$2" action="$3" detail="$4"
   local ts
   ts=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-  local entry
-  entry=$(printf '{"ts":"%s","repo":"%s","module":"%s","action":"%s","detail":"%s"}' \
-    "$ts" "$repo" "$module" "$action" "$detail")
-  # Append to JSON array
-  local tmp
-  tmp=$(mktemp)
-  if command -v python3 &>/dev/null && python3 -c "import sys" &>/dev/null; then
-    python3 -c "
+
+  if command -v python3 &>/dev/null && command python3 -I -c "import sys" &>/dev/null; then
+    command python3 -I -c '
 import json, sys
+
+path = sys.argv[1]
+entry = dict(zip(("ts", "repo", "module", "action", "detail"), sys.argv[2:7]))
 try:
-    with open('$SUMMARY_FILE', 'r') as f:
+    with open(path, "r", encoding="utf-8") as f:
         data = json.load(f)
-    data.append(json.loads('''$entry'''))
-    with open('$SUMMARY_FILE', 'w') as f:
+    data.append(entry)
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
-except Exception:
-    pass
-" 2>/dev/null || echo "$entry" >> "${SUMMARY_FILE}.ndjson"
+except Exception as exc:
+    # Keep the entry: every reader of summary.json also reads the .ndjson file.
+    with open(path + ".ndjson", "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+    print(f"   [WARN]  summary.json not updated ({type(exc).__name__}); entry kept in .ndjson", file=sys.stderr)
+' "$SUMMARY_FILE" "$ts" "$repo" "$module" "$action" "$detail" \
+      || log_error "Could not record summary entry for ${repo} (${module}/${action})" >&2
   elif command -v jq &>/dev/null; then
-    jq --argjson e "$entry" '. += [$e]' "$SUMMARY_FILE" > "$tmp" 2>/dev/null && mv "$tmp" "$SUMMARY_FILE" || echo "$entry" >> "${SUMMARY_FILE}.ndjson"
-
+    jq -cn --arg ts "$ts" --arg repo "$repo" --arg module "$module" --arg action "$action" --arg detail "$detail" \
+      '{ts: $ts, repo: $repo, module: $module, action: $action, detail: $detail}' >> "${SUMMARY_FILE}.ndjson" \
+      || log_error "Could not record summary entry for ${repo} (${module}/${action})" >&2
   else
-    # Fallback: append as newline-delimited JSON
-    echo "$entry" >> "${SUMMARY_FILE}.ndjson"
+    log_error "python3 or jq is required to record summary entry for ${repo} (${module}/${action})" >&2
   fi
-
-
+  return 0
 }
 
 log_info()  { echo "   [INFO]  $*"; }
 log_warn()  { echo "   [WARN]  $*"; }
-log_error() { echo "   [ERROR] $*"; TOTAL_ERRORS=$((TOTAL_ERRORS + 1)); }
+# An error means the bot itself could not do its job, and fails the whole run.
+# It is also written to a file, because counters are lost in subshells.
+# Problems found IN a repository (failing tests, missing license) are warnings.
+log_error() {
+  echo "   [ERROR] $*"
+  TOTAL_ERRORS=$((TOTAL_ERRORS + 1))
+  if [[ -n "${FAILURES_FILE:-}" ]]; then
+    echo "$*" >> "$FAILURES_FILE"
+  fi
+}
 
 # ---- Git helpers ----
 
-commit_and_push() {
-  local msg="$1"
-  git add -A
+# Stage exactly the named files and nothing else.
+# Anything staged earlier is unstaged first, so it cannot ride along in the
+# next commit. Paths are literal: a file called "[slug].tsx" is not a pattern.
+# Returns 1 if nothing was staged, 2 on failure.
+stage_only() {
+  if (( $# == 0 )); then
+    log_error "Refusing to stage files: no explicit file list was given"
+    return 2
+  fi
+  if ! git reset -q; then
+    log_error "Could not clear the staging area in $(basename "$PWD")"
+    return 2
+  fi
+
+  local path
+  for path in "$@"; do
+    if ! git --literal-pathspecs ls-files --error-unmatch -- "$path" &>/dev/null; then
+      # Not tracked: skip if it does not exist, or if the repo ignores it.
+      [[ -e "$path" ]] || continue
+      if git check-ignore -q -- "$path"; then
+        log_warn "Not committing ${path}: it is ignored by this repository"
+        continue
+      fi
+    fi
+    if ! git --literal-pathspecs add -A -- "$path"; then
+      log_error "Could not stage ${path}"
+      return 2
+    fi
+  done
+
   if git diff --cached --quiet; then
     return 1
   fi
+  return 0
+}
+
+# Unstage everything and restore the named files to the last commit, so a change
+# that was not accepted cannot leak into a later commit.
+# Untracked files are left alone; they are never staged unless named explicitly.
+discard_changes() {
+  if ! git reset -q; then
+    log_error "Could not clear the staging area in $(basename "$PWD")"
+    return 1
+  fi
+  local path
+  for path in "$@"; do
+    if git --literal-pathspecs ls-files --error-unmatch -- "$path" &>/dev/null; then
+      if ! git --literal-pathspecs checkout -q HEAD -- "$path"; then
+        log_error "Could not restore ${path}"
+        return 1
+      fi
+    fi
+  done
+  return 0
+}
+
+# Commit the named files to the current branch and push.
+# Usage: commit_and_push "message" file [file...]
+# Returns 1 if there was nothing to commit, 2 on failure.
+commit_and_push() {
+  local msg="$1"
+  shift
+  stage_only "$@" || return $?
+
   # Identity is set via git config --global in the workflow.
   # Using GIT_AUTHOR_* and GIT_COMMITTER_* ensures both match the GitHub account.
   GIT_AUTHOR_NAME="Param96" \
   GIT_AUTHOR_EMAIL="paramppatel100@gmail.com" \
   GIT_COMMITTER_NAME="Param96" \
   GIT_COMMITTER_EMAIL="paramppatel100@gmail.com" \
-  git commit -m "$msg" -q
+  git commit -m "$msg" -q || {
+    log_error "Failed to create maintenance commit: $msg"
+    log_summary "$(basename "$PWD")" "git" "error" "Failed to create maintenance commit"
+    return 2
+  }
   if [[ "$DRY_RUN" == "true" ]]; then
     echo "  [dry-run] would push: $msg"
   else
     if ! git push -q; then
       log_error "Failed to push maintenance commit: $msg"
       log_summary "$(basename "$PWD")" "git" "error" "Failed to push maintenance commit"
-      return 1
+      return 2
     fi
   fi
   TOTAL_FIXES=$((TOTAL_FIXES + 1))
   return 0
 }
 
-# Safe commit — used for formatting-only changes (ESLint, Prettier, Black).
+# Used for formatting-only changes (ESLint, Prettier, Black).
 # Always commits directly to the default branch (same as commit_and_push).
 commit_and_push_safe() {
-  local msg="$1"
-  commit_and_push "$msg"
+  commit_and_push "$@"
 }
 
 # Generate a diff preview of staged changes for PR body or logging.
@@ -109,21 +203,36 @@ diff_preview() {
   fi
 }
 
+# Record a pull-request failure both in the log and in the report.
+_pr_failed() {
+  log_error "$2"
+  log_summary "$1" "pull-request" "error" "$2"
+}
+
 # Propose risky fixes as a pull request instead of committing directly.
-# Usage: propose_as_pr "repo_name" "branch-suffix" "PR Title" "PR body text"
+# Usage: propose_as_pr "repo_name" "branch-suffix" "PR Title" "PR body text" file [file...]
+# Returns 0 if proposed (or already open), 1 if there was nothing to propose, 2 on failure.
+# Whatever happens, the named files must not stay modified on the starting
+# branch: the change may only reach that branch through the pull request.
 propose_as_pr() {
   local repo_name="$1"
   local branch_suffix="$2"
   local pr_title="$3"
   local pr_body="$4"
+  shift 4
   local today
   today=$(date -u +'%Y-%m-%d')
   local branch_name="daily-bot/${branch_suffix}-${today}"
 
-  git add -A
-  if git diff --cached --quiet; then
+  local stage_rc=0
+  stage_only "$@" || stage_rc=$?
+  if (( stage_rc == 1 )); then
     log_info "No changes to propose for ${repo_name}"
     return 1
+  elif (( stage_rc != 0 )); then
+    discard_changes "$@" || true
+    _pr_failed "$repo_name" "Could not prepare PR '${pr_title}' for ${repo_name}"
+    return 2
   fi
 
   if [[ "$DRY_RUN" == "true" ]]; then
@@ -132,8 +241,7 @@ propose_as_pr() {
     echo "  [dry-run] would open PR '${pr_title}' on branch '${branch_name}'"
     echo "  [dry-run] diff preview:"
     echo "$preview"
-    git checkout -- . 2>/dev/null || true
-    git reset HEAD . -q 2>/dev/null || true
+    discard_changes "$@" || return 2
     return 0
   fi
 
@@ -141,13 +249,19 @@ propose_as_pr() {
   local default_branch
   default_branch=$(git symbolic-ref refs/remotes/origin/HEAD 2>/dev/null | sed 's@^refs/remotes/origin/@@' || echo "main")
 
-  # Check if a PR from this bot already exists for this branch
+  default_branch="${default_branch:-main}"
+
+  # Check if a PR of this kind is already open, from today or any earlier day
   local existing_pr
-  existing_pr=$(gh pr list --head "$branch_name" --json number --jq '.[0].number' 2>/dev/null || true)
+  if ! existing_pr=$(gh pr list --state open --limit 500 --json number,headRefName \
+    --jq "[.[] | select(.headRefName | startswith(\"daily-bot/${branch_suffix}-\"))][0].number"); then
+    discard_changes "$@" || true
+    _pr_failed "$repo_name" "Could not check existing PRs for ${repo_name}; no PR opened"
+    return 2
+  fi
   if [[ -n "$existing_pr" && "$existing_pr" != "null" ]]; then
-    log_info "PR #${existing_pr} already exists for ${branch_name} on ${repo_name}; skipping"
-    git checkout -- . 2>/dev/null || true
-    git reset HEAD . -q 2>/dev/null || true
+    log_info "PR #${existing_pr} already exists for ${branch_suffix} on ${repo_name}; skipping"
+    discard_changes "$@" || return 2
     return 0
   fi
 
@@ -155,32 +269,45 @@ propose_as_pr() {
   git checkout -b "$branch_name" -q 2>/dev/null || {
     # Branch might exist remotely; try a fresh one with a counter
     branch_name="${branch_name}-$(date +%s)"
-    git checkout -b "$branch_name" -q
+    git checkout -b "$branch_name" -q || {
+      discard_changes "$@" || true
+      _pr_failed "$repo_name" "Failed to create branch ${branch_name} for ${repo_name}"
+      return 2
+    }
   }
+
+  local failure=""
 
   GIT_AUTHOR_NAME="Param96" \
   GIT_AUTHOR_EMAIL="paramppatel100@gmail.com" \
   GIT_COMMITTER_NAME="Param96" \
   GIT_COMMITTER_EMAIL="paramppatel100@gmail.com" \
-  git commit -m "$pr_title" -q
-
-  git push -u origin "$branch_name" -q 2>/dev/null || {
-    log_error "Failed to push branch ${branch_name} for ${repo_name}"
-    git checkout "$default_branch" -q 2>/dev/null || true
-    return 1
+  git commit -m "$pr_title" -q || {
+    failure="Failed to commit changes for PR '${pr_title}' on ${repo_name}"
+    discard_changes "$@" || true
   }
 
-  gh pr create \
-    --base "$default_branch" \
-    --head "$branch_name" \
-    --title "$pr_title" \
-    --body "$pr_body" \
-    2>/dev/null || {
-    log_warn "Failed to create PR for ${repo_name} (branch: ${branch_name})"
-  }
+  if [[ -z "$failure" ]]; then
+    if ! git push -u origin "$branch_name" -q; then
+      failure="Failed to push branch ${branch_name} for ${repo_name}"
+    elif ! gh pr create \
+      --base "$default_branch" \
+      --head "$branch_name" \
+      --title "$pr_title" \
+      --body "$pr_body"; then
+      failure="Failed to create PR for ${repo_name} (branch: ${branch_name})"
+    fi
+  fi
 
   # Switch back to default branch
-  git checkout "$default_branch" -q 2>/dev/null || true
+  if ! git checkout "$default_branch" -q; then
+    failure="${failure:+${failure}; }Could not return to ${default_branch} on ${repo_name}"
+  fi
+
+  if [[ -n "$failure" ]]; then
+    _pr_failed "$repo_name" "$failure"
+    return 2
+  fi
 
   TOTAL_FIXES=$((TOTAL_FIXES + 1))
   log_info "Opened PR '${pr_title}' on ${repo_name} (branch: ${branch_name})"
@@ -248,43 +375,18 @@ print('true' if any(c in ('failure','timed_out','cancelled') for c in conclusion
   fi
 }
 
-# Revert a specific commit and push, then notify via webhook.
+# DISABLED: automatic rollback is switched off in code, whatever the config says.
+#
+# Do not restore the old `git revert` call. The bot works in one-commit shallow
+# clones, where git sees no parent commit, so reverting deletes EVERY file in the
+# repository. A safe version needs at least: enough history to have a parent, a
+# refusal to revert parentless commits, a bot identity distinct from the owner's,
+# and a check of the resulting diff before pushing.
 rollback_commit() {
   local repo_name="$1"
-  local repo_dir="$2"
   local commit_sha="$3"
-
-  local orig_dir
-  orig_dir="$(pwd)"
-  cd "$repo_dir" || return 1
-
-  if [[ "$DRY_RUN" == "true" ]]; then
-    log_info "[dry-run] would revert commit ${commit_sha} on ${repo_name}"
-    cd "$orig_dir" || true
-    return 0
-  fi
-
-  git -c user.name="Param96" \
-      -c user.email="paramppatel100@gmail.com" \
-      revert --no-edit "$commit_sha" -q 2>/dev/null || {
-    log_error "Failed to revert commit ${commit_sha} on ${repo_name}"
-    cd "$orig_dir" || true
-    return 1
-  }
-
-  git push -q 2>/dev/null || {
-    log_error "Failed to push revert for ${commit_sha} on ${repo_name}"
-    cd "$orig_dir" || true
-    return 1
-  }
-
-  local msg="⚠️ Auto-reverted commit ${commit_sha:0:8} on ${repo_name} — CI was failing after bot fix."
-  send_webhook "$msg"
-  log_warn "$msg"
-  log_summary "$repo_name" "rollback" "reverted" "Reverted commit ${commit_sha:0:8} due to CI failure"
-
-  cd "$orig_dir" || true
-  return 0
+  log_error "Automatic rollback is disabled; commit ${commit_sha:0:8} on ${repo_name} was NOT reverted"
+  return 1
 }
 
 # ---- Rate Limit Awareness ----
@@ -396,14 +498,15 @@ if val is not None:
 _yaml_read_safe() {
   local file="$1" key="$2"
   local result
-  # First, validate the YAML file is parseable
-  if command -v python3 &>/dev/null; then
-    if ! python3 -c "import yaml; yaml.safe_load(open('$file'))" 2>/dev/null; then
+  # First, validate the YAML file is parseable. Same order as _yaml_read: the
+  # publish job has yq but no PyYAML.
+  if command -v yq &>/dev/null; then
+    if ! yq '.' "$file" >/dev/null 2>&1; then
       echo "__YAML_PARSE_ERROR__"
       return
     fi
-  elif command -v yq &>/dev/null; then
-    if ! yq '.' "$file" >/dev/null 2>&1; then
+  elif command -v python3 &>/dev/null; then
+    if ! python3 -c "import yaml; yaml.safe_load(open('$file'))" 2>/dev/null; then
       echo "__YAML_PARSE_ERROR__"
       return
     fi
@@ -430,17 +533,20 @@ fetch_all_repos() {
   local all_repos=""
 
   while true; do
-    api_throttle
+    api_throttle >&2  # stdout is the list of names
     local batch
+    # First line: how many repos GitHub sent, before filtering. Private repos are
+    # left out: their code and findings would end up in this project's logs.
     batch=$(gh api "users/${user}/repos?per_page=${per_page}&page=${page}&type=owner" \
-      --jq '.[] | select(.fork==false and .archived==false) | .name' 2>/dev/null)
-    if [[ -z "$batch" ]]; then
-      break
+      --jq 'length, (.[] | select(.fork==false and .archived==false and .private==false) | .name)') || return 1
+    local count names
+    count=$(head -n 1 <<< "$batch")
+    names=$(tail -n +2 <<< "$batch")
+    [[ "$count" =~ ^[0-9]+$ ]] || return 1
+    if [[ -n "$names" ]]; then
+      all_repos="${all_repos}${all_repos:+$'\n'}${names}"
     fi
-    all_repos="${all_repos}${all_repos:+$'\n'}${batch}"
     # If we got fewer than per_page, we've reached the end
-    local count
-    count=$(echo "$batch" | wc -l | tr -d ' ')
     if (( count < per_page )); then
       break
     fi
@@ -471,6 +577,13 @@ fetch_repo_meta() {
 # Send a webhook message. Used for routine notifications (batched in daily digest).
 send_webhook() {
   local message="$1"
+  # The webhook address is a secret the analyze phase does not have:
+  # queue the message and let the publish phase send it.
+  if in_phase analyze; then
+    python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$message" >> "${STAGING_DIR}/alerts.ndjson" \
+      || log_error "Could not queue an alert"
+    return 0
+  fi
   local webhook_url="${WEBHOOK_URL:-}"
   if [[ -z "$webhook_url" ]]; then
     return 0
@@ -478,7 +591,7 @@ send_webhook() {
   # Works for both Discord and Slack webhooks
   curl -sfS -H "Content-Type: application/json" \
     -d "{\"content\": $(printf '%s' "$message" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))'), \"text\": $(printf '%s' "$message" | python3 -c 'import sys,json; print(json.dumps(sys.stdin.read()))')}" \
-    "$webhook_url" || log_warn "Webhook notification failed"
+    "$webhook_url" || log_error "Webhook notification failed"
 }
 
 # Send a CRITICAL webhook alert immediately.

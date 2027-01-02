@@ -1,0 +1,10 @@
+# Command-line tools installed by lib/install-tools.sh.
+# Checksums were compared on 2027-01-02 with the checksum file published by each
+# project or, for trivy, syft and lychee, with the digest recorded by GitHub.
+# name     version  sha256                                                            member   url
+gitleaks   8.18.4   ba6dbb656933921c775ee5a2d1c13a91046e7952e9d919f9bac4cec61d628e7d  gitleaks https://github.com/gitleaks/gitleaks/releases/download/v8.18.4/gitleaks_8.18.4_linux_x64.tar.gz
+hadolint   2.12.0   56de6d5e5ec427e17b74fa48d51271c7fc0d61244bf5c90e828aab8362d55010  -        https://github.com/hadolint/hadolint/releases/download/v2.12.0/hadolint-Linux-x86_64
+yq         4.44.2   246b781828353a59fb04ffaada241f78a8f3f25c623047b40306def1f6806e71  -        https://github.com/mikefarah/yq/releases/download/v4.44.2/yq_linux_amd64
+trivy      0.73.0   2edd39da482bb4e9831962487b68f68e3928ec3137794757f54d00383d79547b  trivy    https://github.com/aquasecurity/trivy/releases/download/v0.73.0/trivy_0.73.0_Linux-64bit.tar.gz
+syft       1.58.0   8bf6b1b9f1cd0b9eaca595f8f4b45f5d2815850a5b0f78d31fac0023772d24e8  syft     https://github.com/anchore/syft/releases/download/v1.58.0/syft_1.58.0_linux_amd64.tar.gz
+lychee     0.24.2   1f4e0ef7f6554a6ed33dd7ac144fb2e1bbed98598e7af973042fc5cd43951c9a  lychee-x86_64-unknown-linux-gnu/lychee https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/lychee-x86_64-unknown-linux-gnu.tar.gz

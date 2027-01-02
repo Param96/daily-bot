@@ -30,24 +30,17 @@ run_security() {
       if command -v npm &>/dev/null; then
         log_info "Running npm audit fix --force for ${repo_name}..."
         local audit_out
-        audit_out=$(npm audit fix --force 2>&1) || true
+        audit_out=$(npm audit fix --force --ignore-scripts 2>&1) || true
 
-        local pr_mode
-        pr_mode=$(cfg_get "security.npm_audit_pr_mode")
-        if [[ "$pr_mode" == "true" ]]; then
-          local pr_body="## npm audit fix\n\nAutomated security fixes applied by daily-bot.\n\n### Audit Output\n\n\`\`\`\n${audit_out}\n\`\`\`"
-          if propose_as_pr "$repo_name" "npm-audit-fix" "fix: automated npm audit fixes" "$pr_body"; then
-            log_summary "$repo_name" "security" "npm_audit" "Proposed npm audit fixes as PR"
-          else
-            log_summary "$repo_name" "security" "npm_audit" "No changes from npm audit fix"
-          fi
+        # Saved for testing; PR or direct commit is decided when publishing.
+        local change_rc=0
+        collect_change "npm-audit-fix" "$audit_out" package.json package-lock.json || change_rc=$?
+        if (( change_rc == 0 )); then
+          log_summary "$repo_name" "security" "npm_audit" "Prepared npm audit fixes"
+        elif (( change_rc == 2 )); then
+          log_summary "$repo_name" "security" "npm_audit" "ERROR: npm audit fixes could not be saved"
         else
-          if commit_and_push "fix: automated npm audit fixes"; then
-            log_info "Committed and pushed npm audit fixes for ${repo_name}"
-            log_summary "$repo_name" "security" "npm_audit" "Applied automated npm audit fixes"
-          else
-            log_summary "$repo_name" "security" "npm_audit" "No changes from npm audit fix"
-          fi
+          log_summary "$repo_name" "security" "npm_audit" "No changes from npm audit fix"
         fi
       else
         log_warn "npm command not found; skipping npm_audit for ${repo_name}"
@@ -135,9 +128,7 @@ run_security() {
   if [[ "$(cfg_get "security.sbom")" == "true" ]]; then
     if command -v syft &>/dev/null; then
       log_info "Generating SBOM for ${repo_name}..."
-      local sbom_dir="${SCRIPT_DIR}/reports/sbom"
-      mkdir -p "$sbom_dir"
-      local sbom_out="${sbom_dir}/${repo_name}-sbom.json"
+      local sbom_out="${STAGING_DIR}/sbom.json"
       if syft dir:. -o cyclonedx-json > "$sbom_out" 2>/dev/null; then
         local component_count
         component_count=$(python3 -c "import json; d=json.load(open('$sbom_out')); print(len(d.get('components',[])))

@@ -1,0 +1,8 @@
+autoflake
+black
+mypy
+pip-audit
+pytest
+pyyaml
+radon
+vulture

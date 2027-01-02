@@ -1,0 +1,1 @@
+{"name":"daily-bot-tools","private":true,"description":"Pinned Node tools used by daily-bot","dependencies":{"depcheck":"1.4.7","eslint":"10.17.0","jscpd":"5.4.4","prettier":"3.10.3","ts-prune":"0.10.3","typescript":"7.1.2"}}

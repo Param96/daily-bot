@@ -87,8 +87,10 @@ run_reporting_per_repo() {
       fi
       mv "$temp_cl" "$changelog_file"
       
-      if commit_and_push "docs: generate daily CHANGELOG"; then
+      if commit_and_push "docs: generate daily CHANGELOG" "$changelog_file"; then
         log_summary "$repo_name" "reporting" "changelog" "Generated CHANGELOG.md with recent commits"
+      elif (( $? == 2 )); then
+        log_summary "$repo_name" "reporting" "error" "CHANGELOG.md could not be pushed"
       else
         log_summary "$repo_name" "reporting" "changelog" "CHANGELOG.md already up to date"
       fi
@@ -262,7 +264,7 @@ run_reporting_final() {
 
   local today
   today=$(date -u +'%Y-%m-%d')
-  local script_dir="${SCRIPT_DIR:-$(pwd)}"
+  local script_dir="${REPORT_DIR:-${SCRIPT_DIR:-$(pwd)}}"
   local work_dir="${WORKDIR:-/tmp}"
 
   # 1. Daily summary report
@@ -309,7 +311,7 @@ _reporting_generate_daily_summary() {
   mkdir -p "$report_dir"
 
   if command -v python3 &>/dev/null; then
-    python3 - "$today" "$summary_file" "${TOTAL_REPOS:-0}" "${TOTAL_FIXES:-0}" "${TOTAL_ERRORS:-0}" "$report_path" "${work_dir}/repo-stats-today.csv" << 'EOF' || true
+    python3 - "$today" "$summary_file" "${TOTAL_REPOS:-0}" "${TOTAL_FIXES:-0}" "${TOTAL_ERRORS:-0}" "$report_path" "${work_dir}/repo-stats-today.csv" << 'EOF' || log_error "Could not generate the daily report"
 import sys, os, json, csv
 from collections import defaultdict
 
@@ -442,7 +444,7 @@ EOF
   local orig_pwd
   orig_pwd="$(pwd)"
   cd "$script_dir" || return 0
-  commit_and_push "docs: generate daily summary report for ${today}" || true
+  commit_and_push "docs: generate daily summary report for ${today}" "reports/${today}.md" || true
   cd "$orig_pwd" || true
   log_summary "daily-bot" "reporting" "generate_daily_summary" "Report created at reports/${today}.md"
 }
@@ -471,7 +473,7 @@ _reporting_update_stats_dashboard() {
   local orig_pwd
   orig_pwd="$(pwd)"
   cd "$script_dir" || return 0
-  commit_and_push "chore: update daily repo stats dashboard" || true
+  commit_and_push "chore: update daily repo stats dashboard" "stats/repo-stats.csv" || true
   cd "$orig_pwd" || true
   log_summary "daily-bot" "reporting" "update_stats_dashboard" "Appended today's stats to stats/repo-stats.csv"
 }
@@ -493,10 +495,10 @@ _reporting_update_profile_readme() {
 
   local profile_dir="${work_dir}/profile-readme"
   rm -rf "$profile_dir"
-  git clone --depth 1 "https://x-access-token:${gh_token}@github.com/${gh_user}/${gh_user}.git" "$profile_dir" -q || true
+  git clone --depth 1 "https://github.com/${gh_user}/${gh_user}.git" "$profile_dir" -q || true
 
   if [[ ! -d "$profile_dir" ]]; then
-    log_warn "Could not clone profile repo ${gh_user}/${gh_user}; skipping update."
+    log_error "Could not clone profile repo ${gh_user}/${gh_user}; profile README not updated"
     return 0
   fi
 
@@ -508,7 +510,7 @@ _reporting_update_profile_readme() {
   local csv_path="${work_dir}/repo-stats-today.csv"
 
   if command -v python3 &>/dev/null; then
-    python3 - "$today" "${TOTAL_REPOS:-0}" "${TOTAL_FIXES:-0}" "$gh_user" "$csv_path" "$readme_file" << 'EOF' || true
+    python3 - "$today" "${TOTAL_REPOS:-0}" "${TOTAL_FIXES:-0}" "$gh_user" "$csv_path" "$readme_file" << 'EOF' || log_error "Could not generate the profile README"
 import sys, os, csv, re
 
 today = sys.argv[1]
@@ -627,7 +629,7 @@ EOF
   local orig_pwd
   orig_pwd="$(pwd)"
   cd "$profile_dir" || return 0
-  commit_and_push "docs: update daily-bot status in profile README" || true
+  commit_and_push "docs: update daily-bot status in profile README" "$(basename "$readme_file")" || true
   cd "$orig_pwd" || true
 
   log_summary "${gh_user}/${gh_user}" "reporting" "update_profile_readme" "Updated profile README stats section"
@@ -672,7 +674,7 @@ _reporting_send_weekly_digest() {
   local weekly_path="${weekly_dir}/${year}-W${week_num}.md"
 
   if command -v python3 &>/dev/null; then
-    python3 - "$today" "$report_dir" "$weekly_path" "${script_dir}/stats/repo-stats.csv" << 'PYEOF' || true
+    python3 - "$today" "$report_dir" "$weekly_path" "${script_dir}/stats/repo-stats.csv" << 'PYEOF' || log_error "Could not generate the weekly digest"
 import sys, os, json, csv, glob
 from datetime import datetime, timedelta
 from collections import defaultdict
@@ -785,7 +787,7 @@ PYEOF
   local orig_pwd
   orig_pwd="$(pwd)"
   cd "$script_dir" || return 0
-  commit_and_push "docs: generate weekly digest for $(date -u +%Y)-W$(date -u +%V)" || true
+  commit_and_push "docs: generate weekly digest for $(date -u +%Y)-W$(date -u +%V)" "reports/weekly/$(basename "$weekly_path")" || true
   cd "$orig_pwd" || true
 
   # Send webhook with weekly summary
@@ -815,7 +817,7 @@ _reporting_generate_dashboard() {
   local dash_path="${report_dir}/dashboard.svg"
   
   if command -v python3 &>/dev/null; then
-    python3 - "$today" "$csv_path" "$dash_path" << 'PYEOF' || true
+    python3 - "$today" "$csv_path" "$dash_path" << 'PYEOF' || log_error "Could not generate the dashboard"
 import sys, csv, os
 from datetime import datetime
 
@@ -916,7 +918,7 @@ PYEOF
   local orig_pwd
   orig_pwd="$(pwd)"
   cd "$script_dir" || return 0
-  commit_and_push "docs: update cross-repo SVG dashboard" || true
+  commit_and_push "docs: update cross-repo SVG dashboard" "reports/dashboard.svg" || true
   cd "$orig_pwd" || true
   log_summary "daily-bot" "reporting" "dashboard_svg" "Generated cross-repo dashboard at reports/dashboard.svg"
 }
