@@ -8,13 +8,14 @@
 #   - Individual toggles give fine-grained control per feature
 
 # ─────────────────────────────────────────────
-# Lint & Formatting  (safe auto-fix, direct commit)
+# Lint & Formatting  (auto-fix via PR)
 # ─────────────────────────────────────────────
 lint:
   enabled: true
   eslint: true                  # Run ESLint --fix on JS/TS files
   prettier: true                # Run Prettier --write on supported files
   black: true                   # Run Black on Python files
+  pr_mode: true                 # Open PR instead of direct-commit for lint/format fixes
 
 # ─────────────────────────────────────────────
 # Security Checks
@@ -74,15 +75,17 @@ dependencies:
 
 # ─────────────────────────────────────────────
 # Rollback  (auto-revert bot commits that break CI)
+# DISABLED in code until a safe version exists; "true" has no effect.
 # ─────────────────────────────────────────────
 rollback:
-  enabled: true
+  enabled: false
 
 # ─────────────────────────────────────────────
 # Test & Build Gate  (validate repo after auto-fixes)
 # ─────────────────────────────────────────────
 testing:
   enabled: true
+  require_tests: true           # Only publish changes that were tested; false also allows untested ones
   npm_build: true               # Run npm run build after fixes
   npm_test: true                # Run npm test after fixes
   pytest: true                  # Run pytest after fixes

@@ -7,6 +7,7 @@ export WORKDIR
 WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
 export DRY_RUN=false
+unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN PAT_TOKEN WEBHOOK_URL
 source "$SCRIPT_DIR/lib/utils.sh"
 for mod in "$SCRIPT_DIR"/modules/*.sh; do source "$mod"; done
 init_summary
@@ -36,7 +37,7 @@ bash -eu -c '
 # The real worker entry point must honor exclusions before contacting GitHub.
 export EXCLUDE_FILE="$WORKDIR/exclude.txt"
 echo excluded > "$EXCLUDE_FILE"
-GH_USER=example GH_TOKEN=dummy bash "$SCRIPT_DIR/daily-maintenance.sh" --worker excluded
+ALLOW_LOCAL_ANALYSIS=true GH_USER=example bash "$SCRIPT_DIR/daily-maintenance.sh" analyze excluded "$WORKDIR/results"
 
 # Reject backups inside a checkout before producing a commit-sized archive.
 git init -q .
@@ -63,7 +64,9 @@ DRY_RUN=true run_backup example "$PWD"
   }
   DRY_RUN=false
   TOTAL_FIXES=0
-  if commit_and_push 'test rejected push'; then exit 1; fi
+  push_rc=0
+  commit_and_push 'test rejected push' some-file || push_rc=$?
+  [[ "$push_rc" == 2 ]]
   [[ "$TOTAL_FIXES" == 0 ]]
 )
 echo 'Regression checks passed'

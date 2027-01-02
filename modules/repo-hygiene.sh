@@ -7,6 +7,9 @@
 #  2. Labels stale issues and PRs via gh CLI (hygiene.stale_issues)
 #  3. Verifies presence of a README file (hygiene.readme_check)
 #  4. Checks for broken links in Markdown files via lychee (hygiene.broken_links)
+#
+# Runs once per phase: checks of the files themselves in "analyze" (no token),
+# anything that talks to GitHub in "publish".
 # ------------------------------------------------------------------
 
 run_repo_hygiene() {
@@ -24,12 +27,10 @@ run_repo_hygiene() {
     cd "$repo_dir" || return 1
   fi
 
-  export GH_TOKEN="${GH_TOKEN:-}"
-
   # ----------------------------------------------------------------
   # Feature 1: hygiene.stale_branches
   # ----------------------------------------------------------------
-  if [[ "$(cfg_get "hygiene.stale_branches")" == "true" ]]; then
+  if in_phase publish && [[ "$(cfg_get "hygiene.stale_branches")" == "true" ]]; then
     log_info "Checking stale and merged remote branches..."
 
     # Fetch remote branches and update origin/HEAD if needed
@@ -113,7 +114,7 @@ run_repo_hygiene() {
   # ----------------------------------------------------------------
   # Feature 2: hygiene.stale_issues
   # ----------------------------------------------------------------
-  if [[ "$(cfg_get "hygiene.stale_issues")" == "true" ]]; then
+  if in_phase publish && [[ "$(cfg_get "hygiene.stale_issues")" == "true" ]]; then
     if command -v gh &>/dev/null; then
       log_info "Checking stale issues and PRs with gh CLI..."
       local stale_issue_days
@@ -157,7 +158,7 @@ except Exception:
       if [[ -n "$issues_json" && "$issues_json" != "[]" ]]; then
         local stale_issues=""
         if command -v "$py_bin" &>/dev/null; then
-          stale_issues=$("$py_bin" -c "$filter_py" "$issues_json" "$stale_issue_days")
+          stale_issues=$("$py_bin" -I -c "$filter_py" "$issues_json" "$stale_issue_days")
         fi
 
         if [[ -n "$stale_issues" ]]; then
@@ -185,7 +186,7 @@ except Exception:
       if [[ -n "$prs_json" && "$prs_json" != "[]" ]]; then
         local stale_prs=""
         if command -v "$py_bin" &>/dev/null; then
-          stale_prs=$("$py_bin" -c "$filter_py" "$prs_json" "$stale_issue_days")
+          stale_prs=$("$py_bin" -I -c "$filter_py" "$prs_json" "$stale_issue_days")
         fi
 
         if [[ -n "$stale_prs" ]]; then
@@ -217,7 +218,7 @@ except Exception:
   # ----------------------------------------------------------------
   # Feature 3: hygiene.readme_check
   # ----------------------------------------------------------------
-  if [[ "$(cfg_get "hygiene.readme_check")" == "true" ]]; then
+  if in_phase analyze && [[ "$(cfg_get "hygiene.readme_check")" == "true" ]]; then
     log_info "Checking for README file..."
     local has_readme=false
     if [[ -f "README.md" || -f "README" || -f "readme.md" || -f "readme" || -f "README.rst" || -f "README.txt" ]]; then
@@ -235,7 +236,7 @@ except Exception:
   # ----------------------------------------------------------------
   # Feature 4: hygiene.broken_links
   # ----------------------------------------------------------------
-  if [[ "$(cfg_get "hygiene.broken_links")" == "true" ]]; then
+  if in_phase analyze && [[ "$(cfg_get "hygiene.broken_links")" == "true" ]]; then
     if command -v lychee &>/dev/null; then
       log_info "Checking broken links with lychee..."
       local lychee_out
@@ -244,7 +245,7 @@ except Exception:
 
       if [[ $lychee_exit -ne 0 ]]; then
         local broken_summary
-        broken_summary=$(echo "$lychee_out" | grep -E "✗|\[[0-9]{3}\]|Error:" | head -n 10 | tr '\n' ' | ')
+        broken_summary=$(echo "$lychee_out" | grep -E "✗|\[[0-9]{3}\]|\[ERROR\]|Error:" | head -n 10 | tr '\n' ' | ')
         if [[ -z "$broken_summary" ]]; then
           broken_summary=$(echo "$lychee_out" | tail -n 5 | tr '\n' ' | ')
         fi
@@ -261,7 +262,7 @@ except Exception:
   # ----------------------------------------------------------------
   # Feature 5: hygiene.branch_protection — Audit branch protection rules
   # ----------------------------------------------------------------
-  if [[ "$(cfg_get "hygiene.branch_protection")" != "false" ]]; then
+  if in_phase publish && [[ "$(cfg_get "hygiene.branch_protection")" != "false" ]]; then
     local gh_user="${GH_USER:-}"
     if [[ -n "$gh_user" ]]; then
       log_info "Auditing branch protection for ${repo_name}..."
@@ -343,10 +344,11 @@ PYEOF
   # ----------------------------------------------------------------
   # Feature 6: hygiene.orphaned_repos — Flag repos with no recent commits
   # ----------------------------------------------------------------
-  if [[ "$(cfg_get "hygiene.orphaned_repos")" != "false" ]]; then
+  if in_phase analyze && [[ "$(cfg_get "hygiene.orphaned_repos")" != "false" ]]; then
     local orphan_months
     orphan_months=$(cfg_get "hygiene.orphan_months")
-    [[ -z "$orphan_months" || "$orphan_months" == "true" ]] && orphan_months=6
+    # Digits only: this value is placed inside a Python program below.
+    [[ "$orphan_months" =~ ^[0-9]+$ ]] || orphan_months=6
 
     log_info "Checking for repo inactivity (orphan threshold: ${orphan_months} months)..."
     local last_commit_date

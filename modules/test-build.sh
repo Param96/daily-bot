@@ -2,21 +2,11 @@
 # ------------------------------------------------------------------
 # modules/test-build.sh — Test and build validation module for daily-bot
 #
-# Runs AFTER auto-fix modules but BEFORE the final commit.
-# Validates that the repo still builds cleanly and tests pass.
+# Analyze phase only. Called by lib/changes.sh for the original code and then
+# for each automated change; only changes that pass are published.
 #
-# Entry point: run_test_build <repo_name> <repo_dir>
+# Entry point: run_checks [repo_name]   (cwd: the copy to check)
 # ------------------------------------------------------------------
-
-_get_python() {
-  if command -v python3 &>/dev/null && python3 -c "import sys" &>/dev/null; then
-    echo "python3"
-  elif [[ -x "/usr/bin/python3" ]]; then
-    echo "/usr/bin/python3"
-  elif command -v python &>/dev/null && python -c "import sys" &>/dev/null; then
-    echo "python"
-  fi
-}
 
 _run_with_timeout() {
   local timeout_sec="$1"
@@ -33,7 +23,7 @@ _run_with_timeout() {
 _has_npm_build_script() {
   [[ -f package.json ]] || return 1
   local py_cmd
-  py_cmd=$(_get_python)
+  py_cmd=python3
   if [[ -n "$py_cmd" ]]; then
     "$py_cmd" -c "
 import json, sys
@@ -61,7 +51,7 @@ _has_npm_test_script() {
   [[ -f package.json ]] || return 1
   local script_val=""
   local py_cmd
-  py_cmd=$(_get_python)
+  py_cmd=python3
 
   if [[ -n "$py_cmd" ]]; then
     script_val=$("$py_cmd" -c "
@@ -107,109 +97,104 @@ _has_pytest_config_or_tests() {
   return 1
 }
 
-run_test_build() {
-  local repo_name="$1"
-  local repo_dir="$2"
+# Run the repo's own build and tests in the current folder.
+# Sets VALIDATION_STATUS (passed | failed | untested), VALIDATION_REASON,
+# CHECKED_NODE and CHECKED_PYTHON. With a repo name, also records each result.
+run_checks() {
+  local report_as="${1:-}"
+  VALIDATION_STATUS=untested
+  VALIDATION_REASON="no build or tests found"
+  CHECKED_NODE=false
+  CHECKED_PYTHON=false
 
   if ! module_enabled "testing"; then
-    log_info "Module 'testing' is disabled for ${repo_name}"
+    VALIDATION_REASON="the testing module is disabled"
     return 0
   fi
 
-  if [[ ! -d "$repo_dir" ]]; then
-    log_error "Repository directory not found: ${repo_dir}"
-    return 1
-  fi
+  local failures="" output rc
+  local run_build=false run_test=false
+  if [[ "$(cfg_get "testing.npm_build")" == "true" ]] && _has_npm_build_script; then run_build=true; fi
+  if [[ "$(cfg_get "testing.npm_test")" == "true" ]] && _has_npm_test_script; then run_test=true; fi
 
-  local orig_dir
-  orig_dir="$(pwd)"
-  cd "$repo_dir" || return 1
-
-  local test_passed=true
-
-  # 1. Node.js build
-  if [[ "$(cfg_get "testing.npm_build")" == "true" ]]; then
-    if _has_npm_build_script; then
-      log_info "Installing npm dependencies for build on ${repo_name}..."
-      npm ci --ignore-scripts 2>/dev/null || npm install --ignore-scripts 2>/dev/null || true
-
-      log_info "Running npm build for ${repo_name}..."
-      local build_output exit_code=0
-      build_output=$(_run_with_timeout 300 npm run build 2>&1) || exit_code=$?
-
-      if [[ $exit_code -ne 0 ]]; then
-        log_warn "npm run build failed for ${repo_name} (exit code ${exit_code})"
-        test_passed=false
-        log_summary "$repo_name" "test-build" "build_failed" "npm run build failed with exit code ${exit_code}"
-      else
-        log_info "npm run build passed for ${repo_name}"
-        log_summary "$repo_name" "test-build" "build_passed" "npm run build passed successfully"
-      fi
-    fi
-  fi
-
-  # 2. Node.js test
-  if [[ "$(cfg_get "testing.npm_test")" == "true" ]]; then
-    if _has_npm_test_script; then
-      if [[ ! -d "node_modules" ]]; then
-        log_info "Installing npm dependencies for tests on ${repo_name}..."
-        npm ci --ignore-scripts 2>/dev/null || npm install --ignore-scripts 2>/dev/null || true
-      fi
-
-      log_info "Running npm test for ${repo_name}..."
-      local test_output exit_code=0
-      test_output=$(_run_with_timeout 300 npm test 2>&1) || exit_code=$?
-
-      if [[ $exit_code -ne 0 ]]; then
-        log_warn "npm test failed for ${repo_name} (exit code ${exit_code})"
-        test_passed=false
-        log_summary "$repo_name" "test-build" "test_failed" "npm test failed with exit code ${exit_code}"
-      else
-        log_info "npm test passed for ${repo_name}"
-        log_summary "$repo_name" "test-build" "test_passed" "npm test passed successfully"
-      fi
-    fi
-  fi
-
-  # 3. Python pytest
-  if [[ "$(cfg_get "testing.pytest")" == "true" ]]; then
-    if _has_pytest_config_or_tests; then
-      local py_cmd
-      py_cmd=$(_get_python)
-
-      if [[ -n "$py_cmd" ]]; then
-        log_info "Running pytest for ${repo_name}..."
-        local pytest_output exit_code=0
-        pytest_output=$(_run_with_timeout 120 "$py_cmd" -m pytest --tb=short -q 2>&1) || exit_code=$?
-
-        if [[ $exit_code -ne 0 ]]; then
-          log_warn "pytest failed for ${repo_name} (exit code ${exit_code})"
-          test_passed=false
-          log_summary "$repo_name" "test-build" "pytest_failed" "pytest failed with exit code ${exit_code}"
+  # 1. Node.js: install exactly what the lock file says, then build and test
+  if [[ "$run_build" == "true" || "$run_test" == "true" ]]; then
+    local install=(npm install --ignore-scripts)
+    if [[ -f package-lock.json ]]; then install=(npm ci --ignore-scripts); fi
+    rc=0
+    output=$(_run_with_timeout 600 "${install[@]}" 2>&1) || rc=$?
+    if (( rc != 0 )); then
+      _check_failed "$report_as" "install_failed" "${install[0]} ${install[1]}" "$rc" "$output"
+    else
+      if [[ "$run_build" == "true" ]]; then
+        rc=0
+        output=$(_run_with_timeout 300 npm run build 2>&1) || rc=$?
+        if (( rc == 0 )); then
+          CHECKED_NODE=true
+          _check_passed "$report_as" "build_passed" "npm run build"
         else
-          log_info "pytest passed for ${repo_name}"
-          log_summary "$repo_name" "test-build" "pytest_passed" "pytest passed successfully"
+          _check_failed "$report_as" "build_failed" "npm run build" "$rc" "$output"
         fi
-      else
-        log_warn "Python environment not found for pytest in ${repo_name}"
+      fi
+      if [[ "$run_test" == "true" ]]; then
+        rc=0
+        output=$(_run_with_timeout 300 npm test 2>&1) || rc=$?
+        if (( rc == 0 )); then
+          CHECKED_NODE=true
+          _check_passed "$report_as" "test_passed" "npm test"
+        else
+          _check_failed "$report_as" "test_failed" "npm test" "$rc" "$output"
+        fi
       fi
     fi
   fi
 
-  # 4. Gate behavior
-  local status=0
-  if [[ "$test_passed" == "false" ]]; then
-    status=1
-    local uncommitted
-    uncommitted=$(git status --porcelain 2>/dev/null)
-    if [[ -n "$uncommitted" ]]; then
-      git checkout -- . 2>/dev/null || true
-      git clean -fd 2>/dev/null || true
-      log_warn "Auto-fix changes discarded for ${repo_name} — tests/build failed"
-      send_webhook_critical "Test/build validation failed for ${repo_name}. Auto-fix changes discarded."
+  # 2. Python: the repo's requirements go into a throwaway environment
+  if [[ "$(cfg_get "testing.pytest")" == "true" ]] && _has_pytest_config_or_tests; then
+    local venv
+    venv="$(mktemp -d)/venv"
+    rc=0
+    output=$(
+      python3 -m venv --system-site-packages "$venv" 2>&1 || exit 1
+      if [[ -f requirements.txt ]]; then
+        _run_with_timeout 600 "$venv/bin/python" -m pip install -q --disable-pip-version-check -r requirements.txt 2>&1 || exit 1
+      fi
+    ) || rc=$?
+    if (( rc != 0 )); then
+      _check_failed "$report_as" "pytest_failed" "installing Python requirements" "$rc" "$output"
+    else
+      output=$(_run_with_timeout 300 "$venv/bin/python" -m pytest --tb=short -q 2>&1) || rc=$?
+      if (( rc == 0 )); then
+        CHECKED_PYTHON=true
+        _check_passed "$report_as" "pytest_passed" "pytest"
+      elif (( rc == 5 )); then
+        log_info "pytest found no tests"
+      else
+        _check_failed "$report_as" "pytest_failed" "pytest" "$rc" "$output"
+      fi
     fi
+    rm -rf "$(dirname "$venv")"
   fi
 
-  cd "$orig_dir" || true
-  return $status
+  if [[ -n "$failures" ]]; then
+    VALIDATION_STATUS=failed
+    VALIDATION_REASON="$failures"
+  elif [[ "$CHECKED_NODE" == "true" || "$CHECKED_PYTHON" == "true" ]]; then
+    VALIDATION_STATUS=passed
+    VALIDATION_REASON="build and tests passed"
+  fi
+  return 0
+}
+
+_check_passed() {
+  log_info "$3 passed"
+  if [[ -n "$1" ]]; then log_summary "$1" "test-build" "$2" "$3 passed successfully"; fi
+}
+
+# Adds to $failures in run_checks and shows the end of the output.
+_check_failed() {
+  failures="${failures:+${failures}; }$3 failed with exit code $4"
+  log_warn "$3 failed (exit code $4)"
+  printf '%s\n' "$5" | tail -n 15 | sed 's/^/      | /'
+  if [[ -n "$1" ]]; then log_summary "$1" "test-build" "$2" "$3 failed with exit code $4"; fi
 }

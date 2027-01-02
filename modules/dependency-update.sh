@@ -13,7 +13,7 @@
 _get_python() {
   local py
   for py in /usr/bin/python3 /opt/homebrew/bin/python3 /usr/local/bin/python3 python3; do
-    if command -v "$py" &>/dev/null && "$py" -c "import sys, json" &>/dev/null; then
+    if command -v "$py" &>/dev/null && "$py" -I -c "import sys, json" &>/dev/null; then
       echo "$py"
       return 0
     fi
@@ -43,7 +43,7 @@ run_dependency_update() {
   py_cmd="$(_get_python)"
 
   # 1. Node.js dependencies
-  if [[ "$(cfg_get "dependencies.npm_update")" == "true" ]]; then
+  if in_phase analyze && [[ "$(cfg_get "dependencies.npm_update")" == "true" ]]; then
     if [[ -f "package.json" && -f "package-lock.json" ]]; then
       if command -v npm &>/dev/null; then
         log_info "Checking Node.js dependencies for ${repo_name}..."
@@ -94,10 +94,12 @@ else:
 
           if [[ -n "$npm_pr_body" ]]; then
             log_info "Updating npm dependencies for ${repo_name}..."
-            npm update 2>/dev/null || true
-            if propose_as_pr "$repo_name" "deps-npm" "fix: update outdated npm dependencies" "$npm_pr_body"; then
-              log_info "Proposed PR for npm dependency updates on ${repo_name}"
-              log_summary "$repo_name" "dependency-update" "npm" "Proposed PR for outdated npm dependencies"
+            npm update --ignore-scripts 2>/dev/null || true
+            if collect_change "deps-npm" "$npm_pr_body" package.json package-lock.json; then
+              log_info "Prepared npm dependency updates on ${repo_name}"
+              log_summary "$repo_name" "dependency-update" "npm" "Prepared updates for outdated npm dependencies"
+            elif (( $? == 2 )); then
+              log_summary "$repo_name" "dependency-update" "error" "Could not save npm dependency updates"
             else
               log_info "No npm dependency changes to propose for ${repo_name}"
               log_summary "$repo_name" "dependency-update" "npm_clean" "No npm dependency changes to propose"
@@ -117,7 +119,7 @@ else:
   fi
 
   # 2. Python dependencies
-  if [[ "$(cfg_get "dependencies.pip_update")" == "true" ]]; then
+  if in_phase analyze && [[ "$(cfg_get "dependencies.pip_update")" == "true" ]]; then
     if [[ -f "requirements.txt" ]]; then
       if [[ -n "$py_cmd" ]]; then
         log_info "Checking Python dependencies for ${repo_name}..."
@@ -215,9 +217,11 @@ else:
 
         if [[ -n "$pip_pr_body" ]]; then
           log_info "Updating pip dependencies for ${repo_name}..."
-          if propose_as_pr "$repo_name" "deps-pip" "fix: update outdated pip dependencies" "$pip_pr_body"; then
-            log_info "Proposed PR for pip dependency updates on ${repo_name}"
-            log_summary "$repo_name" "dependency-update" "pip" "Proposed PR for outdated pip dependencies"
+          if collect_change "deps-pip" "$pip_pr_body" requirements.txt; then
+            log_info "Prepared pip dependency updates on ${repo_name}"
+            log_summary "$repo_name" "dependency-update" "pip" "Prepared updates for outdated pip dependencies"
+          elif (( $? == 2 )); then
+            log_summary "$repo_name" "dependency-update" "error" "Could not save pip dependency updates"
           else
             log_info "No pip dependency changes to propose for ${repo_name}"
             log_summary "$repo_name" "dependency-update" "pip_clean" "No pip dependency changes to propose"
@@ -233,7 +237,7 @@ else:
   fi
 
   # 3. Auto-merge Dependabot PRs
-  if [[ "$(cfg_get "dependencies.auto_merge_dependabot")" == "true" ]]; then
+  if in_phase publish && [[ "$(cfg_get "dependencies.auto_merge_dependabot")" == "true" ]]; then
     if command -v gh &>/dev/null; then
       log_info "Checking for open dependabot PRs..."
       local pr_list

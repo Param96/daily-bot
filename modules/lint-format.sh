@@ -57,11 +57,11 @@ run_lint_format() {
   # 1. ESLint
   if [[ "$(cfg_get "lint.eslint")" == "true" ]]; then
     if [[ -f package.json ]] && _has_eslint_config; then
-      if command -v npx &>/dev/null; then
+      if _node_tool eslint &>/dev/null; then
         log_info "Running ESLint auto-fix for ${repo_name}..."
-        npx --yes eslint . --fix --quiet || true
+        "$(_node_tool eslint)" . --fix --quiet || true
       else
-        log_warn "npx not found; skipping ESLint for ${repo_name}"
+        log_warn "eslint not installed; skipping ESLint for ${repo_name}"
       fi
     fi
   fi
@@ -69,11 +69,11 @@ run_lint_format() {
   # 2. Prettier
   if [[ "$(cfg_get "lint.prettier")" == "true" ]]; then
     if [[ -f package.json ]] && _has_prettier_config; then
-      if command -v npx &>/dev/null; then
+      if _node_tool prettier &>/dev/null; then
         log_info "Running Prettier auto-fix for ${repo_name}..."
-        npx --yes prettier --write . --loglevel error || true
+        "$(_node_tool prettier)" --write . --log-level error || true
       else
-        log_warn "npx not found; skipping Prettier for ${repo_name}"
+        log_warn "prettier not installed; skipping Prettier for ${repo_name}"
       fi
     fi
   fi
@@ -90,10 +90,14 @@ run_lint_format() {
     fi
   fi
 
-  # Commit & push any changes, log to summary (safe — formatting only)
-  if commit_and_push_safe "fix: automated lint/format fixes"; then
-    log_info "Automated lint/format fixes pushed for ${repo_name}"
-    log_summary "$repo_name" "lint-format" "fixed" "Applied automated lint/format fixes"
+  # Saved for testing; nothing is committed in this phase.
+  local change_rc=0
+  collect_change "lint-format" "ESLint, Prettier and Black (formatting and safe lint fixes)" || change_rc=$?
+  if (( change_rc == 0 )); then
+    log_info "Lint/format fixes prepared for ${repo_name}"
+    log_summary "$repo_name" "lint-format" "fixed" "Prepared automated lint/format fixes"
+  elif (( change_rc == 2 )); then
+    log_summary "$repo_name" "lint-format" "error" "Lint/format fixes could not be saved"
   else
     log_info "No lint/format changes required for ${repo_name}"
     log_summary "$repo_name" "lint-format" "clean" "No lint/format fixes required"
